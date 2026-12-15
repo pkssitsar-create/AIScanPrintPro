@@ -12,92 +12,135 @@ import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
 import android.net.nsd.NsdManager
 import android.net.nsd.NsdServiceInfo
+import android.net.wifi.WifiManager
 import android.os.Build
 import android.provider.Settings
 import androidx.core.content.ContextCompat
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
-import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.withContext
-import java.net.Inet4Address
 import java.net.InetSocketAddress
-import java.net.NetworkInterface
 import java.net.Socket
+import java.util.Collections
 
 class PrinterDiscoveryEngine(private val context: Context) {
 
     private val _scanState = MutableStateFlow<PrinterScanState>(PrinterScanState.Idle)
     val scanState: StateFlow<PrinterScanState> = _scanState
 
-    private val foundMap = linkedMapOf<String, DiscoveredPrinter>()
-    private var nsdManager: NsdManager? = null
-    private var discoveryListener: NsdManager.DiscoveryListener? = null
-
     suspend fun startFullScan(manualIp: String? = null) = withContext(Dispatchers.IO) {
         _scanState.value = PrinterScanState.Scanning
-        foundMap.clear()
+        val found = Collections.synchronizedList(mutableListOf<DiscoveredPrinter>())
 
+        // 1. USB OTG Connected Printers
+        found.addAll(scanUsbPrinters())
+
+        // 2. Paired Bluetooth Printers
+        found.addAll(scanBluetoothPrinters())
+
+        // 3. Manual IP Check
         if (!manualIp.isNullOrBlank()) {
             val cleanIp = manualIp.trim()
-            if (isPortOpen(cleanIp, 9100, 600) || isPortOpen(cleanIp, 631, 600)) {
-                val p = DiscoveredPrinter(
-                    id = "manual_$cleanIp",
-                    name = "Network Printer ($cleanIp)",
-                    address = cleanIp,
-                    port = 9100,
-                    type = ConnectionType.WIFI
+            if (isPortOpen(cleanIp, 9100, 1500) || isPortOpen(cleanIp, 631, 1500) || isPortOpen(cleanIp, 80, 1500)) {
+                found.add(
+                    DiscoveredPrinter(
+                        id = "manual_$cleanIp",
+                        name = "Network Printer ($cleanIp)",
+                        address = cleanIp,
+                        type = ConnectionType.WIFI,
+                        port = 9100
+                    )
                 )
-                foundMap[p.id] = p
-                _scanState.value = PrinterScanState.Found(foundMap.values.toList())
-                return@withContext
-            } else {
-                _scanState.value = PrinterScanState.Error(
-                    message = "IP $cleanIp पर कोई प्रिंटर रिस्पॉन्स नहीं मिला। प्रिंटर ऑन और सेम Wi-Fi पर होना ज़रूरी है।"
-                )
-                return@withContext
             }
         }
 
-        // 1. Scan USB OTG Printers
-        scanUsbPrinters()
-
-        // 2. Scan Paired Bluetooth Printers
-        scanBluetoothPrinters()
-
-        // 3. Check Wi-Fi & Scan mDNS + Port 9100 Subnet in parallel
-        val wifiConnected = isWifiConnected()
-        if (wifiConnected) {
-            startNsdDiscovery()
-            scanSubnetPort9100()
-            delay(1400)
-            stopNsdDiscovery()
+        // 4. Real mDNS / NSD Discovery + Local Subnet Scan
+        if (isWifiConnected()) {
+            val nsdJob = async { discoverViaNsd(found) }
+            val subnetJob = async { found.addAll(scanWifiSubnet()) }
+            nsdJob.await()
+            subnetJob.await()
+        } else {
+            delay(1500)
         }
 
-        val results = foundMap.values.toList()
-        if (results.isNotEmpty()) {
-            _scanState.value = PrinterScanState.Found(results)
-        } else if (!wifiConnected) {
-            _scanState.value = PrinterScanState.Error(
-                message = "Wi-Fi बंद है और कोई USB/Bluetooth प्रिंटर जुड़ा नहीं है।",
-                actionLabel = "Wi-Fi ऑन करें",
-                settingsAction = Settings.ACTION_WIFI_SETTINGS
-            )
+        val unique = found.distinctBy { it.address }
+        if (unique.isNotEmpty()) {
+            _scanState.value = PrinterScanState.Found(unique)
         } else {
-            _scanState.value = PrinterScanState.Error(
-                message = "कोई प्रिंटर नहीं मिला। प्रिंटर ऑन करें या नीचे Manual IP डालें।",
-                actionLabel = "Wi-Fi सेटिंग्स",
-                settingsAction = Settings.ACTION_WIFI_SETTINGS
-            )
+            if (!isWifiConnected()) {
+                _scanState.value = PrinterScanState.Error(
+                    message = "कोई USB या Bluetooth प्रिंटर जुड़ा नहीं मिला। Wi-Fi प्रिंटर खोजने के लिए Wi-Fi चालू करें या नीचे IP डालें।",
+                    settingsAction = Settings.ACTION_WIFI_SETTINGS,
+                    actionLabel = "Wi-Fi Settings खोलें"
+                )
+            } else {
+                _scanState.value = PrinterScanState.Error(
+                    message = "नेटवर्क पर प्रिंटर नहीं मिला। प्रिंटर का IP (जैसे 192.168.1.50 या Wi-Fi Direct 192.168.223.1) डालकर Connect दबाएं।"
+                )
+            }
         }
     }
 
-    private fun scanUsbPrinters() {
+    private suspend fun discoverViaNsd(targetList: MutableList<DiscoveredPrinter>) = withContext(Dispatchers.Main) {
+        val nsdManager = context.getSystemService(Context.NSD_SERVICE) as? NsdManager ?: return@withContext
+        val serviceTypes = listOf("_ipp._tcp.", "_pdl-datastream._tcp.", "_printer._tcp.")
+        val listeners = mutableListOf<NsdManager.DiscoveryListener>()
+
+        serviceTypes.forEach { serviceType ->
+            val listener = object : NsdManager.DiscoveryListener {
+                override fun onDiscoveryStarted(regType: String) {}
+                override fun onServiceFound(service: NsdServiceInfo) {
+                    try {
+                        @Suppress("DEPRECATION")
+                        nsdManager.resolveService(service, object : NsdManager.ResolveListener {
+                            override fun onResolveFailed(serviceInfo: NsdServiceInfo, errorCode: Int) {}
+                            override fun onServiceResolved(resolved: NsdServiceInfo) {
+                                @Suppress("DEPRECATION")
+                                val hostIp = resolved.host?.hostAddress ?: return
+                                targetList.add(
+                                    DiscoveredPrinter(
+                                        id = "nsd_$hostIp",
+                                        name = resolved.serviceName.ifBlank { "Wi-Fi Printer ($hostIp)" },
+                                        address = hostIp,
+                                        type = ConnectionType.WIFI,
+                                        port = if (resolved.port > 0) resolved.port else 9100
+                                    )
+                                )
+                            }
+                        })
+                    } catch (_: Exception) {
+                    }
+                }
+                override fun onServiceLost(service: NsdServiceInfo) {}
+                override fun onDiscoveryStopped(serviceType: String) {}
+                override fun onStartDiscoveryFailed(serviceType: String, errorCode: Int) {}
+                override fun onStopDiscoveryFailed(serviceType: String, errorCode: Int) {}
+            }
+            try {
+                nsdManager.discoverServices(serviceType, NsdManager.PROTOCOL_DNS_SD, listener)
+                listeners.add(listener)
+            } catch (_: Exception) {
+            }
+        }
+
+        delay(3500)
+        listeners.forEach {
+            try {
+                nsdManager.stopServiceDiscovery(it)
+            } catch (_: Exception) {
+            }
+        }
+    }
+
+    private fun scanUsbPrinters(): List<DiscoveredPrinter> {
+        val list = mutableListOf<DiscoveredPrinter>()
         try {
-            val usbManager = context.getSystemService(Context.USB_SERVICE) as? UsbManager ?: return
+            val usbManager = context.getSystemService(Context.USB_SERVICE) as? UsbManager ?: return emptyList()
             usbManager.deviceList.values.forEach { device ->
                 var isPrinter = device.deviceClass == UsbConstants.USB_CLASS_PRINTER
                 if (!isPrinter) {
@@ -108,133 +151,87 @@ class PrinterDiscoveryEngine(private val context: Context) {
                         }
                     }
                 }
-                if (isPrinter) {
-                    val label = device.productName ?: "USB OTG Printer (${device.vendorId})"
-                    val p = DiscoveredPrinter(
-                        id = "usb_${device.deviceId}",
-                        name = label,
-                        address = device.deviceName,
-                        type = ConnectionType.USB_OTG
+                if (isPrinter || usbManager.deviceList.size == 1) {
+                    val label = device.productName?.takeIf { it.isNotBlank() }
+                        ?: "USB OTG Printer (${device.vendorId}:${device.productId})"
+                    list.add(
+                        DiscoveredPrinter(
+                            id = "usb_${device.deviceId}",
+                            name = label,
+                            address = "USB-OTG-${device.deviceId}",
+                            type = ConnectionType.USB_OTG,
+                            port = 0
+                        )
                     )
-                    foundMap[p.id] = p
                 }
             }
         } catch (_: Exception) {
         }
+        return list
     }
 
     @SuppressLint("MissingPermission")
-    private fun scanBluetoothPrinters() {
+    private fun scanBluetoothPrinters(): List<DiscoveredPrinter> {
+        val list = mutableListOf<DiscoveredPrinter>()
         try {
-            val bm = context.getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager
-            val adapter: BluetoothAdapter = bm?.adapter ?: return
-            if (!adapter.isEnabled) return
-
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                if (ContextCompat.checkSelfPermission(
-                        context,
-                        Manifest.permission.BLUETOOTH_CONNECT
-                    ) != PackageManager.PERMISSION_GRANTED
-                ) return
+                val granted = ContextCompat.checkSelfPermission(
+                    context,
+                    Manifest.permission.BLUETOOTH_CONNECT
+                ) == PackageManager.PERMISSION_GRANTED
+                if (!granted) return emptyList()
             }
-
-            adapter.bondedDevices?.forEach { dev ->
-                val majorClass = dev.bluetoothClass?.majorDeviceClass
-                val name = dev.name ?: "Bluetooth Printer"
-                val looksLikePrinter = majorClass == 1536 ||
-                        name.contains("print", true) ||
-                        name.contains("pos", true) ||
-                        name.contains("thermal", true) ||
-                        name.contains("hp", true) ||
-                        name.contains("epson", true) ||
-                        name.contains("canon", true) ||
-                        name.contains("brother", true)
-
-                if (looksLikePrinter) {
-                    val p = DiscoveredPrinter(
-                        id = "bt_${dev.address}",
-                        name = name,
-                        address = dev.address,
-                        type = ConnectionType.BLUETOOTH,
-                        isColorSupported = false
-                    )
-                    foundMap[p.id] = p
-                }
-            }
-        } catch (_: Exception) {
-        }
-    }
-
-    private fun startNsdDiscovery() {
-        try {
-            nsdManager = context.getSystemService(Context.NSD_SERVICE) as? NsdManager
-            discoveryListener = object : NsdManager.DiscoveryListener {
-                override fun onDiscoveryStarted(regType: String) {}
-                override fun onServiceFound(service: NsdServiceInfo) {
-                    nsdManager?.resolveService(service, object : NsdManager.ResolveListener {
-                        override fun onResolveFailed(serviceInfo: NsdServiceInfo, errorCode: Int) {}
-                        override fun onServiceResolved(serviceInfo: NsdServiceInfo) {
-                            val host = serviceInfo.host?.hostAddress ?: return
-                            val port = if (serviceInfo.port > 0) serviceInfo.port else 9100
-                            val cleanName = serviceInfo.serviceName
-                                .replace("\\032", " ")
-                                .trim()
-                            val p = DiscoveredPrinter(
-                                id = "wifi_$host",
-                                name = cleanName,
-                                address = host,
-                                port = port,
-                                type = ConnectionType.WIFI
-                            )
-                            foundMap[p.id] = p
-                            _scanState.value = PrinterScanState.Found(foundMap.values.toList())
-                        }
-                    })
-                }
-                override fun onServiceLost(service: NsdServiceInfo) {}
-                override fun onDiscoveryStopped(serviceType: String) {}
-                override fun onStartDiscoveryFailed(serviceType: String, errorCode: Int) {}
-                override fun onStopDiscoveryFailed(serviceType: String, errorCode: Int) {}
-            }
-            nsdManager?.discoverServices(
-                "_ipp._tcp.",
-                NsdManager.PROTOCOL_DNS_SD,
-                discoveryListener
-            )
-        } catch (_: Exception) {
-        }
-    }
-
-    private fun stopNsdDiscovery() {
-        try {
-            discoveryListener?.let { nsdManager?.stopServiceDiscovery(it) }
-        } catch (_: Exception) {
-        }
-    }
-
-    private suspend fun scanSubnetPort9100() = coroutineScope {
-        val localIp = getLocalIpv4Address() ?: return@coroutineScope
-        val prefix = localIp.substringBeforeLast(".")
-        val jobs = (1..254).map { host ->
-            async(Dispatchers.IO) {
-                val targetIp = "$prefix.$host"
-                if (targetIp != localIp && isPortOpen(targetIp, 9100, 180)) {
-                    val existing = foundMap["wifi_$targetIp"]
-                    if (existing == null) {
-                        val p = DiscoveredPrinter(
-                            id = "wifi_$targetIp",
-                            name = "Wi-Fi Direct/LAN Printer ($targetIp)",
-                            address = targetIp,
-                            port = 9100,
-                            type = ConnectionType.WIFI
+            val btManager = context.getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager
+            val adapter: BluetoothAdapter? = btManager?.adapter
+            if (adapter != null && adapter.isEnabled) {
+                adapter.bondedDevices?.forEach { dev ->
+                    list.add(
+                        DiscoveredPrinter(
+                            id = "bt_${dev.address}",
+                            name = dev.name ?: "Bluetooth Printer",
+                            address = dev.address,
+                            type = ConnectionType.BLUETOOTH,
+                            port = 0
                         )
-                        foundMap[p.id] = p
-                        _scanState.value = PrinterScanState.Found(foundMap.values.toList())
-                    }
+                    )
                 }
             }
+        } catch (_: Exception) {
         }
-        jobs.awaitAll()
+        return list
+    }
+
+    private suspend fun scanWifiSubnet(): List<DiscoveredPrinter> = withContext(Dispatchers.IO) {
+        val results = mutableListOf<DiscoveredPrinter>()
+        try {
+            val wifiManager = context.applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
+            @Suppress("DEPRECATION")
+            val ipInt = wifiManager?.connectionInfo?.ipAddress ?: 0
+            if (ipInt == 0) return@withContext emptyList()
+
+            val prefix = "${ipInt and 0xff}.${ipInt shr 8 and 0xff}.${ipInt shr 16 and 0xff}"
+            val selfLast = ipInt shr 24 and 0xff
+
+            val specialIps = listOf("192.168.223.1", "192.168.192.168", "192.168.0.1")
+            val allTargets = (1..254).filter { it != selfLast }.map { "$prefix.$it" } + specialIps
+
+            val checks = allTargets.distinct().map { targetIp ->
+                async {
+                    if (isPortOpen(targetIp, 9100, 220) || isPortOpen(targetIp, 631, 220)) {
+                        DiscoveredPrinter(
+                            id = "wifi_$targetIp",
+                            name = "Wi-Fi Printer ($targetIp)",
+                            address = targetIp,
+                            type = ConnectionType.WIFI,
+                            port = 9100
+                        )
+                    } else null
+                }
+            }
+            results.addAll(checks.awaitAll().filterNotNull())
+        } catch (_: Exception) {
+        }
+        results
     }
 
     private fun isPortOpen(ip: String, port: Int, timeoutMs: Int): Boolean {
@@ -249,26 +246,9 @@ class PrinterDiscoveryEngine(private val context: Context) {
     }
 
     private fun isWifiConnected(): Boolean {
-        val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
-            ?: return false
-        val network = cm.activeNetwork ?: return false
-        val caps = cm.getNetworkCapabilities(network) ?: return false
+        val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return false
+        val net = cm.activeNetwork ?: return false
+        val caps = cm.getNetworkCapabilities(net) ?: return false
         return caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)
-    }
-
-    private fun getLocalIpv4Address(): String? {
-        try {
-            val interfaces = NetworkInterface.getNetworkInterfaces() ?: return null
-            for (intf in interfaces) {
-                if (!intf.isUp || intf.isLoopback) continue
-                for (addr in intf.inetAddresses) {
-                    if (!addr.isLoopbackAddress && addr is Inet4Address) {
-                        return addr.hostAddress
-                    }
-                }
-            }
-        } catch (_: Exception) {
-        }
-        return null
     }
 }
