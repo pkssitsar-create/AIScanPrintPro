@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<paths>
+    <cache-path name="shared_scans" path="scans/" />
+    <cache-path name="shared_pdfs" path="pdfs/" />
+    <files-path name="saved_docs" path="documents/" />
+    <external-cache-path name="ext_cache" path="." />
+</paths>
