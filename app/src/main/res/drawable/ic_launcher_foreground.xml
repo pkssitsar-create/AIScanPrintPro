@@ -1,0 +1,70 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:aapt="http://schemas.android.com/aapt"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+
+    <!-- Printer Top Tray -->
+    <path
+        android:pathData="M34,24 L74,24 L74,36 L34,36 Z"
+        android:fillColor="#E2E8F0" />
+
+    <!-- Document Sheet with Scan Line -->
+    <path
+        android:pathData="M38,20 L70,20 L70,38 L38,38 Z"
+        android:fillColor="#FFFFFF" />
+
+    <!-- Printer Main Body -->
+    <path
+        android:pathData="M24,36 C21.8,36 20,37.8 20,40 L20,64 C20,66.2 21.8,68 24,68 L84,68 C86.2,68 88,66.2 88,64 L88,40 C88,37.8 86.2,36 84,36 Z">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:startX="20"
+                android:startY="36"
+                android:endX="88"
+                android:endY="68"
+                android:type="linear">
+                <item android:offset="0.0" android:color="#2563EB" />
+                <item android:offset="1.0" android:color="#0284C7" />
+            </gradient>
+        </aapt:attr>
+    </path>
+
+    <!-- Status LED -->
+    <path
+        android:pathData="M78,44 A2.5,2.5 0 1,1 77.9,44 Z"
+        android:fillColor="#4ADE80" />
+
+    <!-- Output Paper Sheet -->
+    <path
+        android:pathData="M34,56 L74,56 L74,84 L34,84 Z"
+        android:fillColor="#F8FAFC" />
+
+    <!-- Document Lines on Output Paper -->
+    <path
+        android:pathData="M40,64 L68,64 L68,66.5 L40,66.5 Z"
+        android:fillColor="#94A3B8" />
+    <path
+        android:pathData="M40,71 L62,71 L62,73.5 L40,73.5 Z"
+        android:fillColor="#CBD5E1" />
+
+    <!-- Glowing Cyan AI Scanner Laser Beam -->
+    <path
+        android:pathData="M26,51 L82,51 L82,54 L26,54 Z"
+        android:fillColor="#38BDF8" />
+
+    <!-- Premium Gold AI Badge -->
+    <path
+        android:pathData="M62,70 C62,66.7 64.7,64 68,64 L82,64 C85.3,64 88,66.7 88,70 L88,78 C88,81.3 85.3,84 82,84 L68,84 C64.7,84 62,81.3 62,78 Z"
+        android:fillColor="#F59E0B" />
+    <!-- Letter A -->
+    <path
+        android:pathData="M68.5,79 L71.5,69 L73.5,69 L76.5,79 L74.6,79 L74,76.8 L71,76.8 L70.4,79 Z M71.4,75.2 L73.6,75.2 L72.5,71.2 Z"
+        android:fillColor="#0F172A" />
+    <!-- Letter I -->
+    <path
+        android:pathData="M78.5,69 L80.5,69 L80.5,79 L78.5,79 Z"
+        android:fillColor="#0F172A" />
+</vector>
